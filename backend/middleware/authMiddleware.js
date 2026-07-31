@@ -45,8 +45,21 @@ const protect = async (
         });
       }
 
+      if (req.baseUrl === "/api/interview") {
+        console.log("[INTERVIEW] STEP 2 JWT verified.", {
+          userId: req.user.id,
+          path: req.originalUrl,
+        });
+      }
+
       return next();
     } catch (error) {
+      if (req.baseUrl === "/api/interview") {
+        console.error("[INTERVIEW] STEP 2 JWT verification failed.", {
+          path: req.originalUrl,
+          message: error.message,
+        });
+      }
       return res.status(401).json({
         success: false,
         message: "Not Authorized",
@@ -55,6 +68,11 @@ const protect = async (
   }
 
   if (!token) {
+    if (req.baseUrl === "/api/interview") {
+      console.error("[INTERVIEW] STEP 2 JWT missing.", {
+        path: req.originalUrl,
+      });
+    }
     return res.status(401).json({
       success: false,
       message: "No Token",

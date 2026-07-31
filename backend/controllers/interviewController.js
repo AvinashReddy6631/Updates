@@ -6,355 +6,335 @@ const INDIAN_ENGLISH_RULES = `
 - Keep sentences short and friendly — suitable for college students and freshers.
 - Avoid heavy jargon; explain simply if needed.
 - Sound encouraging, not intimidating.
-- Use phrases like "Tell me", "Can you explain", "What do you know about" naturally.
 `;
 
-const parseAiJson = (content, fallback) => {
-  try {
-    if (!content) return fallback;
-    const cleaned = content
-      .replace(/```json/g, "")
-      .replace(/```/g, "")
-      .trim();
-    return JSON.parse(cleaned);
-  } catch (error) {
-    console.error("Failed to parse AI JSON response:", error);
-    return fallback;
-  }
-};
+const log = (step, message, details = {}) =>
+  console.log(`[INTERVIEW] STEP ${step} ${message}`, details);
 
-const getOpenRouterError = (error) => {
-  const status = Number(error.status || error.response?.status);
-
-  const knownErrors = {
-    401: {
-      message: "The OpenRouter API key is invalid or belongs to an unknown account.",
-      code: "OPENROUTER_INVALID_API_KEY",
-      responseStatus: 502,
-    },
-    403: {
-      message: "OpenRouter access was denied for this API key.",
-      code: "OPENROUTER_ACCESS_DENIED",
-      responseStatus: 502,
-    },
-    404: {
-      message: "The configured OpenRouter model is invalid or unavailable.",
-      code: "OPENROUTER_INVALID_MODEL",
-      responseStatus: 502,
-    },
-    429: {
-      message: "OpenRouter rate limit exceeded. Please try again shortly.",
-      code: "OPENROUTER_RATE_LIMITED",
-      responseStatus: 429,
-    },
-    500: {
-      message: "OpenRouter server error. Please try again shortly.",
-      code: "OPENROUTER_SERVER_ERROR",
-      responseStatus: 503,
-    },
-  };
-
-  if (knownErrors[status]) {
-    const { responseStatus, ...details } = knownErrors[status];
-    return { status: responseStatus, providerStatus: status, ...details };
-  }
-
-  if (status >= 500 && status < 600) {
-    return {
-      status: 503,
-      providerStatus: status,
-      code: "OPENROUTER_SERVER_ERROR",
-      message: "OpenRouter server error. Please try again shortly.",
-    };
-  }
-
-  if (
-    error.name === "APIConnectionError" ||
-    error.code === "ECONNREFUSED" ||
-    error.code === "ENOTFOUND" ||
-    error.code === "ETIMEDOUT"
-  ) {
-    return {
-      status: 503,
-      code: "OPENROUTER_UNREACHABLE",
-      message: "Unable to reach OpenRouter. Please try again shortly.",
-    };
-  }
-
-  return {
-    status: status >= 400 && status < 500 ? 502 : 500,
-    code: "OPENROUTER_REQUEST_FAILED",
-    message:
-      error.response?.data?.error?.message ||
-      error.response?.data?.message ||
-      "OpenRouter request failed. Please try again shortly.",
-  };
-};
-
-const sendOpenRouterError = (res, error) => {
-  const { status, code, message, providerStatus } = getOpenRouterError(error);
-  return res.status(status).json({
-    success: false,
-    code,
-    message,
-    ...(providerStatus && { providerStatus }),
+const logFailure = (step, message, error) =>
+  console.error(`[INTERVIEW] STEP ${step} ${message}`, {
+    code: error?.code,
+    status: error?.status || error?.response?.status,
+    message: error?.message,
   });
+
+const clampScore = (value) => Math.max(1, Math.min(10, Math.round(Number(value) || 5)));
+
+const parseAiJson = (content) => {
+  if (typeof content !== "string" || !content.trim()) {
+    throw new Error("OpenRouter returned an empty response.");
+  }
+
+  const cleaned = content.replace(/```json/gi, "").replace(/```/g, "").trim();
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+  const json =
+    firstBrace >= 0 && lastBrace >= firstBrace
+      ? cleaned.slice(firstBrace, lastBrace + 1)
+      : cleaned;
+
+  try {
+    return JSON.parse(json);
+  } catch (error) {
+    error.message = `OpenRouter returned invalid JSON: ${error.message}`;
+    throw error;
+  }
 };
 
 const validateQuestions = (questions) =>
   Array.isArray(questions) &&
-  questions.length > 0 &&
+  questions.length === 10 &&
   questions.every((question) => typeof question === "string" && question.trim());
 
-const generateQuestions = async (req, res) => {
-  try {
-    const { role } = req.body;
+const getContent = (response) => {
+  const content = response?.choices?.[0]?.message?.content;
+  if (!content || typeof content !== "string") {
+    throw new Error("OpenRouter returned no message content.");
+  }
+  return content.trim();
+};
 
-    if (!role?.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: "Role is required to generate interview questions",
+const runOpenRouter = async ({ operation, messages, parse, validate, maxTokens }) => {
+  const config = ai.getOpenRouterConfig();
+  const attempts = [config.primaryModel, config.primaryModel, config.fallbackModel];
+  let lastError;
+
+  for (let index = 0; index < attempts.length; index += 1) {
+    const model = attempts[index];
+    const stage = index === 0 ? "initial request" : index === 1 ? "retry" : "fallback model";
+
+    try {
+      log(4, `Sending OpenRouter ${operation} request (${stage}).`, {
+        model,
+        timeoutMs: config.timeoutMs,
       });
-    }
 
-    if (!process.env.OPENROUTER_API_KEY) {
-      return res.status(500).json({
-        success: false,
-        message: "OpenRouter API key is not configured on the server",
-      });
-    }
-
-    const response = await ai.chat.completions.create({
-      model: "openrouter/auto",
-      messages: [
+      const response = await ai.chat.completions.create(
         {
-          role: "user",
-          content: `
-You are an Indian HR interviewer conducting a campus placement interview for a ${role} role.
-
-Generate EXACTLY 10 SHORT interview questions.
-
-${INDIAN_ENGLISH_RULES}
-
-Question mix:
-- 2 introduction / background questions
-- 3 role-specific technical basics (fresher level)
-- 2 behavioural / teamwork questions
-- 2 situational questions
-- 1 closing question ("Any questions for us?" or "Why should we hire you?")
-
-Each question must be under 15 words. Return ONLY valid JSON:
-
-{
-  "questions": ["Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8", "Q9", "Q10"]
-}
-`, 
+          model,
+          messages,
+          temperature: 0.3,
+          max_tokens: maxTokens,
         },
-      ],
+        { timeout: config.timeoutMs }
+      );
+
+      const content = getContent(response);
+      log(5, `OpenRouter ${operation} response received.`, {
+        requestedModel: model,
+        resolvedModel: response.model || model,
+        attempt: index + 1,
+      });
+
+      const data = parse ? parse(content) : content;
+      if (validate && !validate(data)) {
+        throw new Error(`OpenRouter returned an invalid ${operation} format.`);
+      }
+
+      log(6, `Parsed ${operation} response.`, { attempt: index + 1 });
+      return { data, attempts: index + 1, model: response.model || model };
+    } catch (error) {
+      lastError = error;
+      logFailure(4, `OpenRouter ${operation} ${stage} failed.`, error);
+    }
+  }
+
+  if (lastError) lastError.attempts = attempts.length;
+  throw lastError || new Error(`OpenRouter ${operation} failed.`);
+};
+
+const technicalQuestionsFor = (role) => {
+  const normalizedRole = role.toLowerCase();
+
+  if (normalizedRole.includes("frontend")) {
+    return ["What is JSX in React?", "How do props and state differ?", "How do you make a responsive page?"];
+  }
+  if (normalizedRole.includes("backend")) {
+    return ["What is a REST API?", "How would you secure an API?", "What is database indexing?"];
+  }
+  if (normalizedRole.includes("full stack")) {
+    return ["How does a frontend call an API?", "What is JWT used for?", "How would you design a CRUD app?"];
+  }
+  if (normalizedRole.includes("python")) {
+    return ["What are Python virtual environments?", "How do lists and tuples differ?", "How would you handle Python errors?"];
+  }
+  if (normalizedRole.includes("java")) {
+    return ["What is object-oriented programming?", "How do interfaces differ from classes?", "What is exception handling in Java?"];
+  }
+  if (normalizedRole.includes("data analyst")) {
+    return ["What is a SQL JOIN?", "How do you handle missing data?", "What makes a dashboard useful?"];
+  }
+  if (normalizedRole.includes("data scientist")) {
+    return ["What is overfitting in machine learning?", "How do you split training data?", "Which metric evaluates a classifier?"];
+  }
+  if (normalizedRole.includes("ai")) {
+    return ["What is an LLM?", "How do embeddings help AI search?", "How would you evaluate an AI model?"];
+  }
+
+  return [
+    `What core skills are needed for ${role}?`,
+    `Describe a tool you would use in ${role}.`,
+    `How would you solve a simple ${role} problem?`,
+  ];
+};
+
+const localQuestions = (role) => [
+  "Tell me about yourself.",
+  `Why are you interested in this ${role} role?`,
+  ...technicalQuestionsFor(role),
+  "Describe a project you are proud of.",
+  "How do you work in a team?",
+  "How would you handle a difficult deadline?",
+  "What would you do if you made a mistake?",
+  "Why should we hire you?",
+];
+
+const localEvaluation = (answer) => {
+  const words = answer.trim().split(/\s+/).filter(Boolean).length;
+  const score = clampScore(words < 15 ? 4 : words < 40 ? 6 : words < 90 ? 7 : 8);
+
+  return {
+    score,
+    communicationScore: clampScore(words < 20 ? score - 1 : score),
+    feedback:
+      words < 30
+        ? "Good start. Add a clear example from your project or college work."
+        : "Good attempt. Your answer has useful detail; end with the result or learning.",
+    strengths: ["You answered the question directly", "You shared relevant information"],
+    weaknesses: ["Add a specific example", "Use a clear beginning, action, and result"],
+    recommendation: "Use the STAR method to make your next answer more structured.",
+  };
+};
+
+const localReport = (transcript) => {
+  const average = (field) =>
+    transcript.reduce((total, entry) => total + Number(entry[field] || 0), 0) /
+    transcript.length;
+  const averageScore = Number(average("score").toFixed(1));
+  const averageCommunication = Number(average("communicationScore").toFixed(1));
+  const averageConfidence = Number(
+    (average("confidenceScore") / 10 || averageCommunication).toFixed(1)
+  );
+  const grade =
+    averageScore >= 8 ? "Excellent" : averageScore >= 6 ? "Good" : averageScore >= 4 ? "Average" : "Needs Practice";
+
+  return {
+    averageScore,
+    averageCommunication,
+    averageConfidence,
+    grade,
+    strengths: ["Completed the interview", "Answered each question", "Kept practising under interview conditions"],
+    weaknesses: ["Use more specific examples", "Structure answers with STAR", "Explain outcomes clearly"],
+    recommendations: ["Practise one role-specific topic daily", "Record and review your answers", "Prepare two project stories"],
+    summary: "Good effort completing the mock interview. Keep practising clear, example-based answers to build confidence.",
+  };
+};
+
+const generateQuestions = async (req, res) => {
+  log(3, "Role received for question generation.", { role: req.body?.role });
+  const role = req.body?.role?.trim();
+
+  if (!role) {
+    return res.status(400).json({ success: false, code: "ROLE_REQUIRED", message: "Role is required to generate interview questions." });
+  }
+
+  try {
+    const result = await runOpenRouter({
+      operation: "question generation",
+      maxTokens: 500,
+      messages: [{
+        role: "user",
+        content: `You are an Indian HR interviewer conducting a campus placement interview for a ${role} role. Generate EXACTLY 10 short fresher interview questions. ${INDIAN_ENGLISH_RULES}\nQuestion mix: 2 introduction questions, 3 role-specific technical basics, 2 behavioural questions, 2 situational questions, and 1 closing question. Each question must be under 15 words. Return ONLY JSON: {"questions":["Q1","Q2","Q3","Q4","Q5","Q6","Q7","Q8","Q9","Q10"]}.`,
+      }],
+      parse: parseAiJson,
+      validate: (data) => validateQuestions(data.questions),
     });
 
-    const content = response.choices?.[0]?.message?.content;
-
-    if (!content) {
-      return res.status(502).json({
-        success: false,
-        message: "OpenRouter returned an empty response",
-      });
-    }
-
-    const data = parseAiJson(
-      content,
-      { questions: [] }
-    );
-
-    if (!validateQuestions(data.questions)) {
-      return res.status(502).json({
-        success: false,
-        message: "OpenRouter returned an invalid questions format",
-      });
-    }
-
-    res.status(200).json({
+    log(7, "AI question response sent.", { source: "openrouter", attempts: result.attempts });
+    return res.status(200).json({
       success: true,
-      questions: data.questions.map((question) => question.trim()),
+      questions: result.data.questions.map((question) => question.trim()),
+      source: "openrouter",
+      attempts: result.attempts,
+      model: result.model,
     });
   } catch (error) {
-    console.error(error);
-    return sendOpenRouterError(res, error);
+    logFailure(4, "AI question generation unavailable; using offline questions.", error);
+    const questions = localQuestions(role);
+    const attempts = Number(error.attempts) || 0;
+    log(7, "Offline question response sent.", { source: "offline", attempts, questionCount: questions.length });
+    return res.status(200).json({
+      success: true,
+      questions,
+      source: "offline",
+      attempts,
+      message: "Using offline interview questions while AI is unavailable.",
+    });
   }
 };
 
 const evaluateAnswer = async (req, res) => {
-  try {
-    const {
-      question,
-      answer,
-      role,
-      previousQuestions = [],
-      isLastQuestion = false,
-    } = req.body;
+  const { question, answer, role } = req.body || {};
+  log(3, "Evaluation payload received.", { role, hasQuestion: Boolean(question), answerLength: answer?.trim()?.length || 0 });
 
-    const feedbackResponse = await ai.chat.completions.create({
-      model: "openrouter/auto",
-      messages: [
-        {
-          role: "user",
-          content: `
-You are a friendly Indian HR interviewer evaluating a student's mock interview answer.
-
-${INDIAN_ENGLISH_RULES}
-
-Role: ${role}
-Question: ${question}
-Answer: ${answer || "(No answer provided)"}
-
-Evaluate fairly for a fresher/student level.
-
-Return ONLY valid JSON:
-{
-  "score": 7,
-  "communicationScore": 7,
-  "feedback": "2-3 short sentences of encouraging feedback",
-  "strengths": ["One specific strength", "Another strength"],
-  "weaknesses": ["One area to improve", "Another area"],
-  "recommendation": "One practical tip for next time"
-}
-
-Scoring guide (1-10):
-- score: overall answer quality (content, relevance, examples)
-- communicationScore: clarity, structure, confidence in delivery
-`,
-        },
-      ],
-    });
-
-    const feedbackData = parseAiJson(
-      feedbackResponse.choices[0].message.content,
-      {
-        score: 5,
-        communicationScore: 5,
-        feedback: "Good attempt! Keep practising with more examples from your projects.",
-        strengths: ["You attempted the question"],
-        weaknesses: ["Add more specific examples"],
-        recommendation: "Practice the STAR method for behavioural questions.",
-      }
-    );
-
-    let nextQuestion = null;
-
-    if (!isLastQuestion) {
-      const nextQuestionResponse = await ai.chat.completions.create({
-        model: "openrouter/auto",
-        messages: [
-          {
-            role: "user",
-            content: `
-Generate ONE SHORT interview question for a ${role} fresher interview.
-
-Already asked:
-${[question, ...previousQuestions].join("\n")}
-
-${INDIAN_ENGLISH_RULES}
-- Under 15 words
-- Do not repeat any previous question
-- Fresher / campus placement level
-
-Return ONLY the question text, nothing else.
-`,
-          },
-        ],
-      });
-
-      nextQuestion = nextQuestionResponse.choices[0].message.content.trim();
-    }
-
-    await Interview.create({
-      user: req.user.id,
-      role,
-      score: Number(feedbackData.score || 0),
-    });
-
-    res.status(200).json({
-      success: true,
-      score: feedbackData.score,
-      communicationScore: feedbackData.communicationScore,
-      feedback: feedbackData.feedback,
-      strengths: feedbackData.strengths || [],
-      weaknesses: feedbackData.weaknesses || [],
-      recommendation: feedbackData.recommendation || "",
-      nextQuestion,
-    });
-  } catch (error) {
-    console.error(error);
-    return sendOpenRouterError(res, error);
+  if (!role?.trim() || !question?.trim() || !answer?.trim()) {
+    return res.status(400).json({ success: false, code: "EVALUATION_FIELDS_REQUIRED", message: "Role, question, and answer are required to evaluate an answer." });
   }
+
+  let evaluation;
+  let source = "openrouter";
+  let attempts = 0;
+
+  try {
+    const result = await runOpenRouter({
+      operation: "answer evaluation",
+      maxTokens: 400,
+      messages: [{
+        role: "user",
+        content: `You are a friendly Indian HR interviewer evaluating a student's mock interview answer. ${INDIAN_ENGLISH_RULES}\nRole: ${role}\nQuestion: ${question}\nAnswer: ${answer}\nEvaluate fairly for a fresher. Return ONLY JSON: {"score":7,"communicationScore":7,"feedback":"2-3 short encouraging sentences","strengths":["specific strength"],"weaknesses":["improvement area"],"recommendation":"one practical tip"}. Scores must be 1-10.`,
+      }],
+      parse: parseAiJson,
+      validate: (data) => data && typeof data.feedback === "string" && Array.isArray(data.strengths) && Array.isArray(data.weaknesses),
+    });
+    evaluation = result.data;
+    attempts = result.attempts;
+  } catch (error) {
+    logFailure(4, "AI answer evaluation unavailable; using offline evaluation.", error);
+    evaluation = localEvaluation(answer);
+    source = "offline";
+    attempts = Number(error.attempts) || 0;
+  }
+
+  let scoreRecorded = true;
+  try {
+    await Interview.create({ user: req.user.id, role: role.trim(), score: clampScore(evaluation.score) });
+  } catch (error) {
+    scoreRecorded = false;
+    logFailure(7, "Per-answer interview score was not saved.", error);
+  }
+
+  const response = {
+    success: true,
+    score: clampScore(evaluation.score),
+    communicationScore: clampScore(evaluation.communicationScore),
+    feedback: evaluation.feedback,
+    strengths: Array.isArray(evaluation.strengths) ? evaluation.strengths : [],
+    weaknesses: Array.isArray(evaluation.weaknesses) ? evaluation.weaknesses : [],
+    recommendation: evaluation.recommendation || "Use the STAR method for your next answer.",
+    nextQuestion: null,
+    source,
+    attempts,
+    scoreRecorded,
+  };
+  log(7, "Answer evaluation response sent.", { source, attempts, scoreRecorded });
+  return res.status(200).json(response);
 };
 
 const generateFinalReport = async (req, res) => {
+  const { role, transcript = [] } = req.body || {};
+  log(3, "Final-report payload received.", { role, transcriptEntries: Array.isArray(transcript) ? transcript.length : 0 });
+
+  if (!role?.trim() || !Array.isArray(transcript) || transcript.length === 0) {
+    return res.status(400).json({ success: false, code: "REPORT_FIELDS_REQUIRED", message: "Role and a non-empty interview transcript are required for the final report." });
+  }
+
+  const transcriptText = transcript
+    .map((entry, index) => `Q${index + 1}: ${entry.question}\nA: ${entry.answer}\nScore: ${entry.score}/10 | Communication: ${entry.communicationScore}/10`)
+    .join("\n\n");
+
   try {
-    const { role, transcript = [] } = req.body;
-
-    const transcriptText = transcript
-      .map(
-        (entry, i) =>
-          `Q${i + 1}: ${entry.question}\nA: ${entry.answer}\nScore: ${entry.score}/10 | Communication: ${entry.communicationScore}/10`
-      )
-      .join("\n\n");
-
-    const response = await ai.chat.completions.create({
-      model: "openrouter/auto",
-      messages: [
-        {
-          role: "user",
-          content: `
-You are an Indian career coach reviewing a student's complete mock interview for a ${role} role.
-
-${INDIAN_ENGLISH_RULES}
-
-Full interview transcript:
-${transcriptText}
-
-Create a final performance report. Return ONLY valid JSON:
-{
-  "averageScore": 7.5,
-  "averageCommunication": 7.0,
-  "averageConfidence": 7.0,
-  "grade": "Good",
-  "strengths": ["Top strength 1", "Top strength 2", "Top strength 3"],
-  "weaknesses": ["Key weakness 1", "Key weakness 2", "Key weakness 3"],
-  "recommendations": ["Actionable tip 1", "Actionable tip 2", "Actionable tip 3"],
-  "summary": "2-3 sentence overall summary in encouraging Indian English"
-}
-
-grade options: Excellent, Good, Average, Needs Practice
-`,
-        },
-      ],
+    const result = await runOpenRouter({
+      operation: "final report",
+      maxTokens: 600,
+      messages: [{
+        role: "user",
+        content: `You are an Indian career coach reviewing a ${role} mock interview. ${INDIAN_ENGLISH_RULES}\nTranscript:\n${transcriptText}\nReturn ONLY JSON: {"averageScore":7.5,"averageCommunication":7,"averageConfidence":7,"grade":"Good","strengths":["top strength"],"weaknesses":["key weakness"],"recommendations":["actionable tip"],"summary":"encouraging 2-3 sentence summary"}. Grade must be Excellent, Good, Average, or Needs Practice.`,
+      }],
+      parse: parseAiJson,
+      validate: (data) => data && typeof data.summary === "string" && Array.isArray(data.strengths) && Array.isArray(data.weaknesses) && Array.isArray(data.recommendations),
     });
 
-    const report = parseAiJson(response.choices[0].message.content, {
-      averageScore: 5,
-      averageCommunication: 5,
-      averageConfidence: 5,
-      grade: "Average",
-      strengths: ["Completed the full interview"],
-      weaknesses: ["Practice more structured answers"],
-      recommendations: ["Review common interview questions daily"],
-      summary: "Good effort! Keep practising to build confidence.",
-    });
-
-    res.status(200).json({
+    const report = {
+      ...result.data,
+      averageScore: Number(result.data.averageScore) || localReport(transcript).averageScore,
+      averageCommunication: Number(result.data.averageCommunication) || localReport(transcript).averageCommunication,
+      averageConfidence: Number(result.data.averageConfidence) || localReport(transcript).averageConfidence,
+    };
+    log(7, "AI final-report response sent.", { source: "openrouter", attempts: result.attempts });
+    return res.status(200).json({ success: true, report, source: "openrouter", attempts: result.attempts, model: result.model });
+  } catch (error) {
+    logFailure(4, "AI final report unavailable; using offline report.", error);
+    const report = localReport(transcript);
+    const attempts = Number(error.attempts) || 0;
+    log(7, "Offline final-report response sent.", { source: "offline", attempts });
+    return res.status(200).json({
       success: true,
       report,
+      source: "offline",
+      attempts,
+      message: "Using an offline final report while AI is unavailable.",
     });
-  } catch (error) {
-    console.error(error);
-    return sendOpenRouterError(res, error);
   }
 };
 
-module.exports = {
-  generateQuestions,
-  evaluateAnswer,
-  generateFinalReport,
-};
+module.exports = { generateQuestions, evaluateAnswer, generateFinalReport };

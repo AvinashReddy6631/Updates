@@ -140,6 +140,7 @@ export default function MockInterview() {
   const [questionIndex, setQuestionIndex] = useState(0);
   const [answer, setAnswer] = useState("");
   const [loading, setLoading] = useState(false);
+  const [generationStatus, setGenerationStatus] = useState("");
   const [isRecording, setIsRecording] = useState(false);
   const [confidenceScore, setConfidenceScore] = useState(0);
   const [communicationScore, setCommunicationScore] = useState(0);
@@ -234,11 +235,24 @@ export default function MockInterview() {
 
   const loadQuestions = async () => {
     setLoading(true);
+    setGenerationStatus("Loading...");
     setError("");
     try {
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+      setGenerationStatus("Generating Questions...");
       const res = await generateQuestions(role);
       const qs = res.data.questions || [];
       if (qs.length < 1) throw new Error("Could not generate questions");
+
+      if (res.data.attempts > 1) {
+        setGenerationStatus("Retrying...");
+        await new Promise((resolve) => setTimeout(resolve, 450));
+      }
+      if (res.data.source === "offline") {
+        setGenerationStatus("Using Offline Questions...");
+        await new Promise((resolve) => setTimeout(resolve, 700));
+      }
+
       setQuestions(qs.slice(0, TOTAL_QUESTIONS));
       setStep("session");
       speakText(
@@ -250,6 +264,7 @@ export default function MockInterview() {
       );
     } finally {
       setLoading(false);
+      setGenerationStatus("");
     }
   };
 
@@ -261,6 +276,7 @@ export default function MockInterview() {
 
     setLoading(true);
     setError("");
+    setGenerationStatus("");
 
     try {
       const isLast = questionIndex >= TOTAL_QUESTIONS - 1;
@@ -625,9 +641,14 @@ export default function MockInterview() {
                 onClick={loadQuestions}
                 className="rounded-xl bg-brand-600 px-8 py-2.5 text-sm font-semibold text-white shadow-lg shadow-brand-500/25 hover:bg-brand-700 disabled:opacity-50"
               >
-                {loading ? "Preparing Interview…" : "Start Interview →"}
+                {loading ? generationStatus || "Loading..." : "Start Interview →"}
               </button>
             </div>
+            {loading && generationStatus && (
+              <p className="mt-3 text-center text-sm text-slate-500">
+                {generationStatus}
+              </p>
+            )}
           </motion.div>
         )}
 
